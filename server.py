@@ -5,7 +5,8 @@ HOST = "0.0.0.0"
 PORT = 5053
 
 lock = threading.Lock()
-clients = {}  # connection -> username
+clients = {}      # connection -> username (logged-in users only)
+send_locks = {}   # connection -> lock, so two threads never send on one socket at once
 
 trains = {
     "T101": {"status": "on time", "platform": "1"},
@@ -20,7 +21,22 @@ next_incident_id = 1
 
 
 def send_line(conn, text):
-    conn.sendall((text + "\n").encode())
+    send_lock = send_locks.get(conn)
+    if send_lock is None:
+        return
+    with send_lock:
+        conn.sendall((text + "\n").encode())
+
+
+def broadcast(text, skip=None):
+    # send NOTIFY to every logged-in client except the one who made the change
+    with lock:
+        targets = [c for c in clients if c is not skip]
+    for c in targets:
+        try:
+            send_line(c, "NOTIFY|" + text)
+        except OSError:
+            pass  # that client is gone, its own thread will clean up
 
 
 def process_command(conn, parts):
@@ -56,6 +72,7 @@ def process_command(conn, parts):
             if train not in trains:
                 return "ERROR|unknown train"
             trains[train]["status"] = status
+        broadcast(train + " is now " + status, skip=conn)
         return "OK|" + train + " is now " + status
 
     if command == "PLATFORM":
@@ -69,6 +86,7 @@ def process_command(conn, parts):
             if train not in trains:
                 return "ERROR|unknown train"
             trains[train]["platform"] = number
+        broadcast(train + " is now on platform " + number, skip=conn)
         return "OK|" + train + " is now on platform " + number
 
     if command == "REPORT":
@@ -91,6 +109,9 @@ def process_command(conn, parts):
                 "reporter": username,
                 "status": "NEW",
             }
+        broadcast("new incident " + str(incident_id) + " on " + train + ": "
+                  + incident_type + " - " + description
+                  + " (reported by " + username + ")", skip=conn)
         return "OK|incident " + str(incident_id) + " created"
 
     if command == "VIEW_INCIDENTS":
@@ -111,6 +132,8 @@ def process_command(conn, parts):
             if incidents[incident_id]["status"] != "NEW":
                 return "ERROR|incident already acknowledged"
             incidents[incident_id]["status"] = "ACKNOWLEDGED"
+        broadcast("incident " + str(incident_id) + " acknowledged by " + username,
+                  skip=conn)
         return "OK|incident " + str(incident_id) + " acknowledged"
 
     if command == "PROGRESS":
@@ -126,6 +149,8 @@ def process_command(conn, parts):
             if incidents[incident_id]["status"] == "NEW":
                 return "ERROR|acknowledge the incident first"
             incidents[incident_id]["status"] = new_status.upper()
+        broadcast("incident " + str(incident_id) + " is now " + new_status
+                  + " (updated by " + username + ")", skip=conn)
         return "OK|incident " + str(incident_id) + " is now " + new_status
 
     return "ERROR|unknown command"
@@ -133,6 +158,8 @@ def process_command(conn, parts):
 
 def handle_client(conn, addr):
     print("Connected:", addr)
+    with lock:
+        send_locks[conn] = threading.Lock()
     try:
         reader = conn.makefile("r", encoding="utf-8", errors="replace")
         for line in reader:
@@ -149,6 +176,7 @@ def handle_client(conn, addr):
     finally:
         with lock:
             clients.pop(conn, None)
+            send_locks.pop(conn, None)
         conn.close()
         print("Disconnected:", addr)
 
